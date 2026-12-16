@@ -8,6 +8,16 @@ from gym_pybullet_drones.utils.enums import DroneModel, Physics, ActionType, Obs
 
 
 class FlyThruGateAvitary(BaseRLAviary):
+    """Single agent RL problem: fly through a gate."""import os
+import numpy as np
+import pybullet as p
+import pkg_resources
+
+from gym_pybullet_drones.envs.BaseRLAviary import BaseRLAviary
+from gym_pybullet_drones.utils.enums import DroneModel, Physics, ActionType, ObservationType
+
+
+class FlyThruGateAvitary(BaseRLAviary):
     """Single agent RL problem: fly through a gate."""
 
     ################################################################################
@@ -22,7 +32,8 @@ class FlyThruGateAvitary(BaseRLAviary):
                  gui=False,
                  record=False,
                  obs: ObservationType=ObservationType.KIN,
-                 act: ActionType=ActionType.RPM
+                 act: ActionType=ActionType.RPM,
+                 x_scale: float=1.0
                  ):
         """Initialization of a single agent RL environment.
 
@@ -53,6 +64,7 @@ class FlyThruGateAvitary(BaseRLAviary):
 
         """
         self.EPISODE_LEN_SEC = 10
+        self.x_scale = x_scale
         super().__init__(drone_model=drone_model,
                          num_drones = 1,
                          initial_xyzs=initial_xyzs,
@@ -76,82 +88,69 @@ class FlyThruGateAvitary(BaseRLAviary):
         Extends the superclass method and add the gate build of cubes and an architrave.
 
         """
-        super()._addObstacles()
-        g1 = p.loadURDF(pkg_resources.resource_filename('gym_pybullet_drones', 'assets/gate.urdf'),
-                   [0, 1, 0],
-                   p.getQuaternionFromEuler([0, 0, np.pi/2]),
-                   physicsClientId=self.CLIENT
-                   )
-        g2 = p.loadURDF(pkg_resources.resource_filename('gym_pybullet_drones', 'assets/gate.urdf'),
-                   [0.5, 3, 0],
-                   p.getQuaternionFromEuler([0, 0, np.pi/2]),
-                   physicsClientId=self.CLIENT
-                   )
-        g3 = p.loadURDF(pkg_resources.resource_filename('gym_pybullet_drones', 'assets/gate.urdf'),
-                   [-0.5, 5, 0],
-                   p.getQuaternionFromEuler([0, 0, np.pi/2]),
-                   physicsClientId=self.CLIENT
-                   )
-        g4 = p.loadURDF(pkg_resources.resource_filename('gym_pybullet_drones', 'assets/gate.urdf'),
-                   [-0.5, 6, 0],
-                   p.getQuaternionFromEuler([0, 0, np.pi/2]),
-                   physicsClientId=self.CLIENT
-                   )
+        super()._addObstacles()        
+        ys = [1, 3, 5, 6]
+        xs = [0.0, 0.5, -0.5, -0.5]
+        path = pkg_resources.resource_filename('gym_pybullet_drones', 'assets/gate.urdf')
+        quat = p.getQuaternionFromEuler([0, 0, np.pi/2])
+        ids = [p.loadURDF(path, [xs[k] * self.x_scale, ys[k], 0], quat,
+                          physicsClientId=self.CLIENT) for k in range(4)]
+        self.GATE_IDs = np.array(ids)
 
-        self.GATE_IDs = np.array([g1, g2, g3, g4])
+        #self.GATE_IDs = np.array([g1, g2, g3, g4])
 
     def _computeReward(self):
-        """Computes the current reward value.
-
-        Returns
-        -------
-        float
-            The reward.
-
-        """
         state = self._getDroneStateVector(0)
-        rpy = state[7:10]
-        ang_vel=state[13:16]
-        for i, key in enumerate(self.racing_setup.keys()):
-            if self.passing_flag[i]:
-                continue
-            cur_dist = np.linalg.norm(np.array(self.racing_setup[key][0]) - state[:3])
-            prev_dist = np.linalg.norm(np.array(self.racing_setup[key][0]) - self.prev_pos)
-            break
-        self.prev_pos = state[:3]
-        on_way_reward = prev_dist - cur_dist - 0.001 * np.linalg.norm(ang_vel)
+        pos, rpy = state[:3], state[7:10]
+        vel, ang_vel = state[10:13], state[13:16]
+
+        # joriy nishon: birinchi o'tilmagan gate
+        target = next((k for k in self.racing_setup if not self.passing_flag[k]), 3)
+        gate_c = np.array(self.racing_setup[target][0])
+
+        # potensial farqi: muallaq turib "reward yig'ish" mumkin emas
+        progress = np.linalg.norm(gate_c - self.prev_pos) - np.linalg.norm(gate_c - pos)
+        lateral = abs(gate_c[0] - self.prev_pos[0]) - abs(gate_c[0] - pos[0])
+        speed = np.linalg.norm(vel)
+        shaping = (progress + 0.5 * lateral
+                   - 0.001 * np.linalg.norm(ang_vel)
+                   - 0.05 * max(0.0, speed - 2.5))            # tezlik chegarasi
+        self.prev_pos = pos
+
         passing = False
         for i, key in enumerate(self.racing_setup.keys()):
             if self.passing_flag[i]:
                 continue
-            if self.racing_setup[key][1][0] < state[0] < self.racing_setup[key][2][0] and \
-                self.racing_setup[key][1][1] < state[1] < self.racing_setup[key][1][1] + 2*self.offset and \
-                self.offset < state[2] < self.offset + self.h:
+            g = self.racing_setup[key]
+            if g[1][0] < pos[0] < g[2][0] and \
+               g[1][1] < pos[1] < g[1][1] + 2 * self.offset and \
+               self.offset < pos[2] < self.offset + self.h:
                 passing = True
                 self.passing_flag[i] = True
                 break
+
+        self.missed = False
+        if not passing and pos[1] > self.racing_setup[target][1][1] + 2 * self.offset:
+            self.missed = True
+
         self.collide = False
         for i in range(4):
-            contact_points = p.getContactPoints(bodyA=self.DRONE_IDS[0],
-                       bodyB=self.GATE_IDs[i],
-                       physicsClientId=self.CLIENT
-                       )
-            if len(contact_points) != 0:
+            if len(p.getContactPoints(bodyA=self.DRONE_IDS[0], bodyB=self.GATE_IDs[i],
+                                      physicsClientId=self.CLIENT)) != 0:
                 self.collide = True
                 break
-        if passing:
-            print("passing")
-            print(state[:3])
-            print(self.passing_flag)
-            reward = 10
-        elif self.collide:
-            print("collide")
-            print(state[:3])
-            reward = -10
-        else:
-            reward = on_way_reward
 
-        return reward
+        if passing:
+            print("passing"); print(pos); print(self.passing_flag)
+            return 10
+        if self.collide:
+            print("collide"); print(pos)
+            return -10
+        if abs(rpy[0]) > 0.78 or abs(rpy[1]) > 0.78:
+            return -10
+        if self.missed:
+            return -5
+        return shaping
 
     ################################################################################
     def _computeTruncated(self):
@@ -165,7 +164,7 @@ class FlyThruGateAvitary(BaseRLAviary):
         """
         state = self._getDroneStateVector(0)
         if (abs(state[0]) > self.w/2 + 0.5 + 2*self.offset or state[1] > 6 or state[1] < -2 * self.offset \
-        or state[3] > self.h + 2 * self.offset# Truncate when the drone is too far away
+        or state[2] > self.h + 2 * self.offset# Truncate when the drone is too far away
         ):
             if self.passing_flag[0]:
                 print('trucated')
@@ -191,7 +190,7 @@ class FlyThruGateAvitary(BaseRLAviary):
 
         """
         # just require to pass 3rd gate
-        if  self.passing_flag[2] == True or self.collide == True:
+        if  self.passing_flag[3] == True or self.collide == True:
             return True
         else:
             return False
@@ -274,6 +273,33 @@ class FlyThruGateAvitary(BaseRLAviary):
         return norm_and_clipped
 
     ################################################################################
+    def reset(self, seed=None, options=None):
+        if not hasattr(self, '_START_XYZS'):
+            self._START_XYZS = self.INIT_XYZS.copy()
+        start_gate = (options or {}).get('start_gate', 0)
+        if start_gate > 0:
+            prev = self.racing_setup[start_gate - 1][0]        # oldingi gate markazi
+            self.INIT_XYZS = np.array([[prev[0] + np.random.uniform(-0.2, 0.2),
+                                        prev[1] + 0.2,
+                                        0.6 + np.random.uniform(-0.1, 0.1)]])
+        else:
+            self.INIT_XYZS = self._START_XYZS.copy()
+
+        obs, info = super().reset(seed=seed, options=options)
+        self.collide = False
+        self.missed = False
+        if start_gate > 0:
+            self.passing_flag = [i < start_gate for i in range(4)]
+            vel = [np.random.uniform(-1.0, 1.5), np.random.uniform(1.0, 3.0), 0.0]
+            p.resetBaseVelocity(self.DRONE_IDS[0], linearVelocity=vel,
+                                physicsClientId=self.CLIENT)
+            self._updateAndStoreKinematicInformation()
+        self.prev_pos = self._getDroneStateVector(0)[:3]       # xato 2 tuzatildi
+        return self._computeObs(), info                        # xato 1 tuzatildi
+
+    ################################################################################
+
+
 
     def _clipAndNormalizeStateWarning(self,
                                       state,

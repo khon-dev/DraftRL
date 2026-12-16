@@ -94,14 +94,20 @@ class BaseRLAviary(BaseAviary):
         if act == ActionType.VEL:
             self.SPEED_LIMIT = 0.03 * self.MAX_SPEED_KMH * (1000/3600)
 
-        self.w = 2
-        self.h = 1
+        self.w = 1.0
+        self.h = 0.5
         self.offset = 0.1
-        self.racing_setup = { 0: [[0, 1, self.h/2+self.offset], [-self.w/2, 1, self.h+self.offset], [self.w/2, 1, self.h+self.offset], [-self.w/2, 1, self.offset], [self.w/2, 1, self.offset]],
-                            1: [[0.5, 3, self.h/2+self.offset], [-self.w/2+0.5, 3, self.h+self.offset], [self.w/2+0.5, 3, self.h+self.offset], [-self.w/2+0.5, 3, self.offset], [self.w/2+0.5, 3, self.offset]],
-                            2: [[-0.5, 5, self.h/2+self.offset], [-self.w/2-0.5, 5, self.h+self.offset], [self.w/2-0.5, 5, self.h+self.offset], [-self.w/2-0.5, 5, self.offset], [self.w/2-0.5, 5, self.offset]],
-                            3: [[-0.5, 6, self.h/2+self.offset], [-self.w/2-0.5, 6, self.h+self.offset], [self.w/2-0.5, 6, self.h+self.offset], [-self.w/2-0.5, 6, self.offset], [self.w/2-0.5, 6, self.offset]],
-                            }
+        ys = [1, 3, 5, 6]
+        xs = [0.0, 0.5, -0.5, -0.5]
+        sc = getattr(self, 'x_scale', 1.0)
+        self.racing_setup = {}
+        for k in range(4):
+            cx, y = xs[k] * sc, ys[k]
+            self.racing_setup[k] = [[cx, y, self.h/2 + self.offset],
+                                    [cx - self.w/2, y, self.h + self.offset],
+                                    [cx + self.w/2, y, self.h + self.offset],
+                                    [cx - self.w/2, y, self.offset],
+                                    [cx + self.w/2, y, self.offset]]
 
         #self.passing_flag = [False, False, False, False]
         self.prev_pos = self._getDroneStateVector(0)[:3] # init drone state
