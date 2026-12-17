@@ -8,17 +8,16 @@ from gym_pybullet_drones.utils.enums import DroneModel, Physics, ActionType, Obs
 
 
 class FlyThruGateAvitary(BaseRLAviary):
-    """Single agent RL problem: fly through a gate."""import os
-import numpy as np
-import pybullet as p
-import pkg_resources
+    """Single agent RL problem: fly through gates.
 
-from gym_pybullet_drones.envs.BaseRLAviary import BaseRLAviary
-from gym_pybullet_drones.utils.enums import DroneModel, Physics, ActionType, ObservationType
-
-
-class FlyThruGateAvitary(BaseRLAviary):
-    """Single agent RL problem: fly through a gate."""
+    Qo'shimcha bayroqlar (hammasi standart holatda ASL xatti-harakatni beradi):
+      x_scale   : gate larning yon (x) siljishi, 0 = to'g'ri chiziq, 1 = to'liq trassa
+      gate_w/h  : o'tish oynasining kengligi/balandligi (asl 2.0 x 1.0, haqiqiy teshik 1.0 x 0.5)
+      obs_v2    : kengaytirilgan kuzatuv (54 ta son)
+      n_gates   : nechta gate dan o'tgach epizod tugaydi (asl = 3, hammasi = 4)
+      reward_v2 : yangi mukofot (x-xato potensiali, qiyshayish va o'tkazib yuborish jarimasi)
+    reset(options={'start_gate': k}) epizodni k-gate oldidan boshlaydi (curriculum).
+    """
 
     ################################################################################
 
@@ -33,38 +32,21 @@ class FlyThruGateAvitary(BaseRLAviary):
                  record=False,
                  obs: ObservationType=ObservationType.KIN,
                  act: ActionType=ActionType.RPM,
-                 x_scale: float=1.0
+                 x_scale: float=1.0,
+                 gate_w: float=2.0,
+                 gate_h: float=1.0,
+                 obs_v2: bool=False,
+                 reward_v2: bool=False,
+                 n_gates: int=3
                  ):
-        """Initialization of a single agent RL environment.
-
-        Using the generic single agent RL superclass.
-
-        Parameters
-        ----------
-        drone_model : DroneModel, optional
-            The desired drone type (detailed in an .urdf file in folder `assets`).
-        initial_xyzs: ndarray | None, optional
-            (NUM_DRONES, 3)-shaped array containing the initial XYZ position of the drones.
-        initial_rpys: ndarray | None, optional
-            (NUM_DRONES, 3)-shaped array containing the initial orientations of the drones (in radians).
-        physics : Physics, optional
-            The desired implementation of PyBullet physics/custom dynamics.
-        freq : int, optional
-            The frequency (Hz) at which the physics engine steps.
-        aggregate_phy_steps : int, optional
-            The number of physics steps within one call to `BaseAviary.step()`.
-        gui : bool, optional
-            Whether to use PyBullet's GUI.
-        record : bool, optional
-            Whether to save a video of the simulation in folder `files/videos/`.
-        obs : ObservationType, optional
-            The type of observation space (kinematic information or vision)
-        act : ActionType, optional
-            The type of action space (1 or 3D; RPMS, thurst and torques, or waypoint with PID control)
-
-        """
+        # super().__init__ dan OLDIN o'rnatilishi shart (BaseRLAviary ularni o'qiydi)
         self.EPISODE_LEN_SEC = 10
         self.x_scale = x_scale
+        self.gate_w = gate_w
+        self.gate_h = gate_h
+        self.obs_v2 = obs_v2
+        self.reward_v2 = reward_v2
+        self.n_gates = n_gates          # nechta gate o'tilganda epizod muvaffaqiyatli tugaydi (1-4)
         super().__init__(drone_model=drone_model,
                          num_drones = 1,
                          initial_xyzs=initial_xyzs,
@@ -78,17 +60,13 @@ class FlyThruGateAvitary(BaseRLAviary):
                          act=act
                          )
         self.collide = False
-
+        self.missed = False
 
     ################################################################################
 
     def _addObstacles(self):
-        """Add obstacles to the environment.
-
-        Extends the superclass method and add the gate build of cubes and an architrave.
-
-        """
-        super()._addObstacles()        
+        """Gate larni qo'shadi (joylashuvi x_scale ga bog'liq)."""
+        super()._addObstacles()
         ys = [1, 3, 5, 6]
         xs = [0.0, 0.5, -0.5, -0.5]
         path = pkg_resources.resource_filename('gym_pybullet_drones', 'assets/gate.urdf')
@@ -97,24 +75,107 @@ class FlyThruGateAvitary(BaseRLAviary):
                           physicsClientId=self.CLIENT) for k in range(4)]
         self.GATE_IDs = np.array(ids)
 
-        #self.GATE_IDs = np.array([g1, g2, g3, g4])
+    ################################################################################
+
+    def reset(self, seed=None, options=None):
+        """options={'start_gate': k} -> epizod k-gate oldidan, tasodifiy tezlik bilan boshlanadi."""
+        if not hasattr(self, '_START_XYZS'):
+            self._START_XYZS = self.INIT_XYZS.copy()
+        start_gate = (options or {}).get('start_gate', 0)
+        if start_gate > 0:
+            prev = self.racing_setup[start_gate - 1][0]        # oldingi gate markazi
+            self.INIT_XYZS = np.array([[prev[0] + np.random.uniform(-0.2, 0.2),
+                                        prev[1] + 0.2,
+                                        self.h / 2 + self.offset + np.random.uniform(-0.05, 0.05)]])
+        else:
+            self.INIT_XYZS = self._START_XYZS.copy()
+
+        obs, info = super().reset(seed=seed, options=options)
+        self.collide = False
+        self.missed = False
+        if start_gate > 0:
+            self.passing_flag = [i < start_gate for i in range(4)]
+            vel = [np.random.uniform(-1.0, 1.5), np.random.uniform(1.0, 3.0), 0.0]
+            p.resetBaseVelocity(self.DRONE_IDS[0], linearVelocity=vel, physicsClientId=self.CLIENT)
+            self._updateAndStoreKinematicInformation()
+        # asl BaseAviary.reset() boshlang'ich kuzatuvni eski passing_flag bilan hisoblaydi va
+        # prev_pos ni yangilamaydi: ikkalasi shu yerda tuzatiladi
+        self.prev_pos = self._getDroneStateVector(0)[:3]
+        return self._computeObs(), info
+
+    ################################################################################
 
     def _computeReward(self):
+        return self._rewardV2() if self.reward_v2 else self._rewardOriginal()
+
+    def _rewardOriginal(self):
+        """Computes the current reward value.
+
+        Returns
+        -------
+        float
+            The reward.
+
+        """
+        state = self._getDroneStateVector(0)
+        rpy = state[7:10]
+        ang_vel=state[13:16]
+        for i, key in enumerate(self.racing_setup.keys()):
+            if self.passing_flag[i]:
+                continue
+            cur_dist = np.linalg.norm(np.array(self.racing_setup[key][0]) - state[:3])
+            prev_dist = np.linalg.norm(np.array(self.racing_setup[key][0]) - self.prev_pos)
+            break
+        self.prev_pos = state[:3]
+        on_way_reward = prev_dist - cur_dist - 0.001 * np.linalg.norm(ang_vel)
+        passing = False
+        for i, key in enumerate(self.racing_setup.keys()):
+            if self.passing_flag[i]:
+                continue
+            if self.racing_setup[key][1][0] < state[0] < self.racing_setup[key][2][0] and \
+                self.racing_setup[key][1][1] < state[1] < self.racing_setup[key][1][1] + 2*self.offset and \
+                self.offset < state[2] < self.offset + self.h:
+                passing = True
+                self.passing_flag[i] = True
+                break
+        self.collide = False
+        for i in range(4):
+            contact_points = p.getContactPoints(bodyA=self.DRONE_IDS[0],
+                       bodyB=self.GATE_IDs[i],
+                       physicsClientId=self.CLIENT
+                       )
+            if len(contact_points) != 0:
+                self.collide = True
+                break
+        if passing:
+            print("passing")
+            print(state[:3])
+            print(self.passing_flag)
+            reward = 10
+        elif self.collide:
+            print("collide")
+            print(state[:3])
+            reward = -10
+        else:
+            reward = on_way_reward
+
+        return reward
+
+
+    def _rewardV2(self):
         state = self._getDroneStateVector(0)
         pos, rpy = state[:3], state[7:10]
         vel, ang_vel = state[10:13], state[13:16]
 
-        # joriy nishon: birinchi o'tilmagan gate
         target = next((k for k in self.racing_setup if not self.passing_flag[k]), 3)
         gate_c = np.array(self.racing_setup[target][0])
 
-        # potensial farqi: muallaq turib "reward yig'ish" mumkin emas
         progress = np.linalg.norm(gate_c - self.prev_pos) - np.linalg.norm(gate_c - pos)
         lateral = abs(gate_c[0] - self.prev_pos[0]) - abs(gate_c[0] - pos[0])
         speed = np.linalg.norm(vel)
         shaping = (progress + 0.5 * lateral
                    - 0.001 * np.linalg.norm(ang_vel)
-                   - 0.05 * max(0.0, speed - 2.5))            # tezlik chegarasi
+                   - 0.05 * max(0.0, speed - 2.5))
         self.prev_pos = pos
 
         passing = False
@@ -141,10 +202,13 @@ class FlyThruGateAvitary(BaseRLAviary):
                 break
 
         if passing:
-            print("passing"); print(pos); print(self.passing_flag)
+            print("passing")
+            print(pos)
+            print(self.passing_flag)
             return 10
         if self.collide:
-            print("collide"); print(pos)
+            print("collide")
+            print(pos)
             return -10
         if abs(rpy[0]) > 0.78 or abs(rpy[1]) > 0.78:
             return -10
@@ -154,17 +218,11 @@ class FlyThruGateAvitary(BaseRLAviary):
 
     ################################################################################
     def _computeTruncated(self):
-        """Computes the current truncated value.
-
-        Returns
-        -------
-        bool
-            Whether the current episode timed out.
-
-        """
+        """Truncated: chegaradan chiqish, qiyshayish yoki vaqt tugashi.
+        (asl koddagi state[3] xatosi state[2] ga tuzatilgan)"""
         state = self._getDroneStateVector(0)
-        if (abs(state[0]) > self.w/2 + 0.5 + 2*self.offset or state[1] > 6 or state[1] < -2 * self.offset \
-        or state[2] > self.h + 2 * self.offset# Truncate when the drone is too far away
+        if (abs(state[0]) > self.w/2 + 0.5 + 2*self.offset or state[1] > [1, 3, 5, 6][self.n_gates - 1] + 1 or state[1] < -2 * self.offset \
+        or state[2] > self.h + 2 * self.offset  # Truncate when the drone is too far away
         ):
             if self.passing_flag[0]:
                 print('trucated')
@@ -181,16 +239,8 @@ class FlyThruGateAvitary(BaseRLAviary):
             return False
 
     def _computeTerminated(self):
-        """Computes the current done value.
-
-        Returns
-        -------
-        bool
-            Whether the current episode is done.
-
-        """
-        # just require to pass 3rd gate
-        if  self.passing_flag[3] == True or self.collide == True:
+        """Terminated: 3-gate o'tildi, to'qnashuv yoki (reward_v2 da) gate o'tkazib yuborildi."""
+        if self.passing_flag[self.n_gates - 1] == True or self.collide == True or self.missed == True:
             return True
         else:
             return False
@@ -273,33 +323,6 @@ class FlyThruGateAvitary(BaseRLAviary):
         return norm_and_clipped
 
     ################################################################################
-    def reset(self, seed=None, options=None):
-        if not hasattr(self, '_START_XYZS'):
-            self._START_XYZS = self.INIT_XYZS.copy()
-        start_gate = (options or {}).get('start_gate', 0)
-        if start_gate > 0:
-            prev = self.racing_setup[start_gate - 1][0]        # oldingi gate markazi
-            self.INIT_XYZS = np.array([[prev[0] + np.random.uniform(-0.2, 0.2),
-                                        prev[1] + 0.2,
-                                        0.6 + np.random.uniform(-0.1, 0.1)]])
-        else:
-            self.INIT_XYZS = self._START_XYZS.copy()
-
-        obs, info = super().reset(seed=seed, options=options)
-        self.collide = False
-        self.missed = False
-        if start_gate > 0:
-            self.passing_flag = [i < start_gate for i in range(4)]
-            vel = [np.random.uniform(-1.0, 1.5), np.random.uniform(1.0, 3.0), 0.0]
-            p.resetBaseVelocity(self.DRONE_IDS[0], linearVelocity=vel,
-                                physicsClientId=self.CLIENT)
-            self._updateAndStoreKinematicInformation()
-        self.prev_pos = self._getDroneStateVector(0)[:3]       # xato 2 tuzatildi
-        return self._computeObs(), info                        # xato 1 tuzatildi
-
-    ################################################################################
-
-
 
     def _clipAndNormalizeStateWarning(self,
                                       state,

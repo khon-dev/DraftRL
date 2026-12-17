@@ -94,8 +94,9 @@ class BaseRLAviary(BaseAviary):
         if act == ActionType.VEL:
             self.SPEED_LIMIT = 0.03 * self.MAX_SPEED_KMH * (1000/3600)
 
-        self.w = 1.0
-        self.h = 0.5
+        # gate teshigi o'lchami va joylashuvi (FlyThruGateAvitary konstruktoridan keladi)
+        self.w = getattr(self, 'gate_w', 2.0)
+        self.h = getattr(self, 'gate_h', 1.0)
         self.offset = 0.1
         ys = [1, 3, 5, 6]
         xs = [0.0, 0.5, -0.5, -0.5]
@@ -328,6 +329,8 @@ class BaseRLAviary(BaseAviary):
         elif self.OBS_TYPE == ObservationType.KIN:
             ############################################################
             #### OBS SPACE OF SIZE 12
+            if getattr(self, 'obs_v2', False):
+                return self._obsV2()
             for i in range(self.NUM_DRONES):
                 #obs = self._clipAndNormalizeState(self._getDroneStateVector(i))
                 obs = self._getDroneStateVector(i)
@@ -359,3 +362,27 @@ class BaseRLAviary(BaseAviary):
             ############################################################
         else:
             print("[ERROR] in BaseRLAviary._computeObs()")
+
+    ################################################################################
+
+    def _obsV2(self):
+        """Kengaytirilgan kuzatuv (54 ta son):
+        tezlik(3) + aylanish matritsasi(9) + burchak tezligi(3)
+        + keyingi 3 ta gate ning 4 burchagigacha vektorlar(36)
+        + keyingi gate markazi drone koordinatasida(3).
+        """
+        st = self._getDroneStateVector(0)
+        pos, vel, ang_vel = st[:3], st[10:13], st[13:16]
+        R = np.array(p.getMatrixFromQuaternion(st[3:7])).reshape(3, 3)
+
+        remaining = [k for k in range(4) if not self.passing_flag[k]]
+        if not remaining:
+            remaining = [3]
+        idx = (remaining + [remaining[-1]] * 3)[:3]
+
+        feats = [vel, R.flatten(), ang_vel]
+        for k in idx:
+            for j in range(1, 5):
+                feats.append(np.array(self.racing_setup[k][j]) - pos)
+        feats.append(R.T @ (np.array(self.racing_setup[idx[0]][0]) - pos))
+        return np.concatenate(feats).astype('float32').reshape(1, -1)
